@@ -340,9 +340,9 @@ impl App {
         }
     }
 
-    fn open_in_explorer(&mut self, path: &Path) {
-        if let Err(e) = std::process::Command::new("explorer").arg(path).spawn() {
-            self.push_log(LogLevel::Warn, format!("无法打开: {e}"));
+    fn open_with_default_app(&mut self, path: &Path) {
+        if let Err(e) = flashcomp_core::open_with_shell(path) {
+            self.push_log(LogLevel::Warn, format!("无法打开 {}: {e}", path.display()));
         }
     }
 
@@ -692,7 +692,7 @@ impl App {
 
     fn open_output_dir(&mut self) {
         match self.batch_dirs.last().cloned() {
-            Some(dir) => self.open_in_explorer(&dir),
+            Some(dir) => self.open_with_default_app(&dir),
             None => self.push_log(LogLevel::Warn, "本批次还没有输出目录。"),
         }
     }
@@ -1943,7 +1943,7 @@ impl App {
         if let Some(act) = action {
             match act {
                 FlowAction::RemoveSource(i) => self.remove_video(i),
-                FlowAction::OpenFolder(d) => self.open_in_explorer(&d),
+                FlowAction::OpenFolder(d) => self.open_with_default_app(&d),
             }
         }
     }
@@ -2085,7 +2085,7 @@ impl App {
         }
         if let Some(idx) = double_clicked {
             if let Some(path) = self.items.get(idx).map(|i| i.path.clone()) {
-                self.open_in_explorer(&path);
+                self.open_with_default_app(&path);
             }
         }
         if let Some((idx, act)) = menu_action {
@@ -2101,7 +2101,7 @@ impl App {
                         .get(idx)
                         .and_then(|i| i.path.parent().map(Path::to_path_buf))
                     {
-                        self.open_in_explorer(&dir);
+                        self.open_with_default_app(&dir);
                     }
                 }
                 RowMenu::RetryFailed => self.retry_failed(),

@@ -73,6 +73,65 @@ pub fn is_network_path(path: &Path) -> bool {
     false
 }
 
+/// 用系统默认关联打开文件或目录（等价于 Python `os.startfile`）。
+///
+/// 走 `ShellExecuteW` 而非直接启动 `explorer.exe`，以遵循第三方文件管理器
+/// （例如 Arke 接管 `Folder\shell\open`）的默认关联，避免 explorer 启动失败
+/// （0xc0000142）或绕过用户选择的文件管理器。
+#[cfg(windows)]
+pub fn open_with_shell(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lpOperation: *const u16,
+            lpFile: *const u16,
+            lpParameters: *const u16,
+            lpDirectory: *const u16,
+            nShowCmd: i32,
+        ) -> isize;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    const SW_SHOWNORMAL: i32 = 1;
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if ret > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "系统默认程序打开失败（ShellExecuteW 代码 {ret}）：{}",
+            path.display()
+        )))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn open_with_shell(path: &Path) -> io::Result<()> {
+    std::process::Command::new("xdg-open").arg(path).spawn()?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_with_shell(path: &Path) -> io::Result<()> {
+    std::process::Command::new("open").arg(path).spawn()?;
+    Ok(())
+}
+
 /// 以针对用途优化的标志打开只读文件。
 pub fn open_read(path: &Path, mode: ReadMode) -> io::Result<fs::File> {
     let mut opt = fs::OpenOptions::new();
@@ -380,6 +439,13 @@ mod tests {
         assert_eq!(res.compressed_dirs, vec![root.join("a/compressed")]);
         assert_eq!(res.files[0].1 + res.files[1].1, 7);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_with_shell_rejects_missing_path_without_panic() {
+        let missing = PathBuf::from(r"C:\__flashcomp_nonexistent_9f3a1c__");
+        assert!(open_with_shell(&missing).is_err());
     }
 
     #[test]

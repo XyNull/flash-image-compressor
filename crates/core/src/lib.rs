@@ -37,7 +37,7 @@ pub use config::{
 };
 pub use detector::{detect_format, detect_format_from_bytes, Format};
 pub use hwaccel::{HardwareAccelerator, HwType};
-pub use io_util::is_network_path;
+pub use io_util::{is_network_path, open_with_shell};
 pub use logger::Logger;
 pub use overwrite::{
     detect_leftover, detect_leftover_in_dirs, execute_overwrite, find_compressed_dirs,
