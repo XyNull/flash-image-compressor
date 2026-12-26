@@ -1,0 +1,9 @@
+target/
+**/*.rs.bk
+logs/
+config.toml
+gui_state.json
+*.tmp
+*.exe
+/.workbuddy/
+/*.miora

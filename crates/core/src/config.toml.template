@@ -1,0 +1,83 @@
+# 图片压缩工具箱 配置文件
+# 修改后无需改代码，重启程序即可生效
+
+[compression]
+quality = 90                 # JPEG 质量 0-100
+target_size_mb = 5.0         # 超过此体积则循环缩小
+scale_step = 0.9             # 每轮尺寸乘以此比例（0.9 = 缩 10%）
+max_scale_iterations = 6    # 缩小轮数上限（安全阀, 预算算法下通常 1-2 次即达标）
+output_format = "jpeg"       # 输出格式：jpeg
+background_color = [255, 255, 255]  # 透明背景填充色 RGB
+progressive = true
+optimize = true
+force_convert = true         # 强制格式转换: HEIC/WebP/PNG/BMP/TIFF/AVIF → JPEG 时
+                             # 即使压出来比原图大也保留 (原逻辑是"变大就跳过")
+                             # 用途: HEIC/WebP 设备兼容性差, 宁可变大也要转成 JPEG
+                             # false = 恢复旧行为 (变大则跳过, 不产出文件)
+
+[output]
+subdir_name = "compressed"   # 输出子目录名
+default_mode = "subdir"      # subdir | overwrite（默认子目录模式）
+
+[parallel]
+max_workers = 0              # 0 = 自动（CPU 核数），或填固定线程数
+
+[io]
+small_file_threshold_mb = 2.0  # 小于此体积的文件一次性读入内存（减少 SMB/网络往返）
+scan_workers = 8              # 目录扫描并行线程数（SMB/网络路径建议 8-16）
+
+[overwrite]
+retry_count = 2               # 覆盖/删除原图失败后的重试次数（0 = 不重试）
+retry_delay_ms = [500, 1000]  # 每次重试前等待的随机延迟范围（毫秒）
+
+[video]
+crf = 28                     # 质量（越低越好，28 为均衡）
+encoder_priority = ["nvidia", "intel_qsv", "cpu"]  # 硬件编码优先级
+timeout = 300                # 单文件转换超时（秒）
+extension = "mp4"
+
+[video_merge]
+encoder = "av1_qsv"          # 视频合并转码首选编码器: av1_qsv (Intel QSV 硬件 AV1)
+fallback_encoder = "libsvtav1"  # 首选不可用时的回退 (CPU; 本机未装则用 libaom-av1)
+quality = 26                 # 质量 0-63，越低越清晰体积越大 (CRF 标度; QSV 自动换算成 QP)
+                             # 参考 (4K 源实测): 22≈近无损 / 26≈VMAF 97.7 / 30≈VMAF 96.8
+                             # 34≈VMAF 95.9 / 38≈VMAF 94.0 -> 按需取舍体积与画质
+qsv_preset = "veryfast"      # av1_qsv 预设: 实测对体积影响 <0.1%, 只影响耗时, 保持 veryfast
+qsv_profile = "main"         # av1_qsv profile
+keyframe_interval = 2        # 关键帧间隔（秒）
+audio_codec = "aac"          # 音频编码器
+audio_profile = "aac_low"    # 音频规格 (aac_low = AAC LC)
+audio_bitrate = "192k"       # 音频码率基准 (2 声道)。实际按声道数自动放大:
+                             # ≤2ch=×1 / 3-4ch=×1.5 / 5-6ch=×2 (5.1 → 384k) / >6ch=×2.5
+keep_channels = true         # true=声道数保持与原版一致, false=强制 2 声道
+                             # 注: 合并产物一律不带字幕 (多段拼接后字幕时间轴
+                             # 无法保证正确), 原 remove_subtitles 开关已移除
+tolerance_px = 100           # 分辨率容差: 宽高差 ≤ 此值视为相同分辨率 (1918x1080 ≈ 1920x1080)
+max_videos_per_group = 100   # 同一分辨率组视频数超过此值时不合并
+max_output_files = 10        # 目录内分辨率组数(即目标文件数)超过此值时不合并
+output_prefix = "V"          # 输出文件名前缀 → V1.mp4, V2.mp4
+output_extension = "mp4"
+overwrite_existing = false   # 目标文件已存在时: true=覆盖, false=跳过该组
+mixed_codec_merge = true     # 组内视频编码不一致时: true=逐源统一规格后拼接转 AV1
+                             # (推荐, 只编码一次), false=跳过该组
+                             # 复制流拼接失败(同编码但参数不一致)也会退回这条路径
+timeout = 3600               # 单次合并+转码超时（秒）
+concat_workers = 10          # 视频合并并发数（阶段1 复制流拼接, 同时进行的组数）
+transcode_workers = 2        # 转AV1并发数（阶段2 转码, QSV 硬编建议 1-2）
+concat_genpts = true         # concat 输入加 -fflags +genpts (补全缺失 PTS)
+normalize_pts = true         # 转码前 setpts=N/fps/TB 重排视频时间戳:
+                             # concat 产物/QSV 编码器对 PTS 空洞会放大为
+                             # 时长虚增+中段冻结帧, 重排后时长=帧数/fps
+duration_check = true        # 合并后校验成片时长 vs 源视频时长之和
+duration_tolerance_pct = 3.0 # 时长偏差容忍 (相对百分比, 超过则报时长异常)
+duration_tolerance_min_s = 1.0  # 时长偏差容忍下限 (秒)
+duration_repair = true       # 时长异常时尝试从 concat 列表重转码修复,
+                             # 仍异常则在流图目标节点标红色感叹号提醒
+
+[ui]
+max_name_len = 22            # 状态栏文件名截断长度
+max_path_len = 55            # 列表路径截断长度
+title = "图片压缩工具箱"
+
+[logging]
+log_dir = "./logs"           # 日志目录（相对路径以 ~/.config/flash-image-compressor 为基准，默认即其下 logs/）
