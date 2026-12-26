@@ -66,11 +66,51 @@ enum RowMenu {
     RetryFailed,
 }
 
+/// 中央主区标签页：图片列表 / 视频合并流图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainTab {
+    Images,
+    Videos,
+}
+
+impl MainTab {
+    fn as_str(self) -> &'static str {
+        match self {
+            MainTab::Images => "images",
+            MainTab::Videos => "videos",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "videos" => MainTab::Videos,
+            _ => MainTab::Images,
+        }
+    }
+
+    fn toggled(self) -> Self {
+        match self {
+            MainTab::Images => MainTab::Videos,
+            MainTab::Videos => MainTab::Images,
+        }
+    }
+}
+
+/// 纯视频扫描完成后的落点标签：当前图片列表为空且队列里有视频时，切到视频标签。
+fn tab_after_scan(current: MainTab, has_images: bool, has_videos: bool) -> MainTab {
+    if !has_images && has_videos {
+        MainTab::Videos
+    } else {
+        current
+    }
+}
+
 pub struct App {
     cfg: Config,
     config_path: PathBuf,
     logger: Arc<Logger>,
     theme: ThemeMode,
+    tab: MainTab,
     mode: OutputMode,
 
     items: Vec<QueueItem>,
@@ -133,15 +173,21 @@ impl App {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let state_path = app_dir.join("gui_state.json");
-        let theme = std::fs::read_to_string(&state_path)
+        let gui_state = std::fs::read_to_string(&state_path)
             .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| {
-                v.get("theme")
-                    .and_then(|t| t.as_str())
-                    .map(ThemeMode::from_str)
-            })
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        let theme = gui_state
+            .as_ref()
+            .and_then(|v| v.get("theme"))
+            .and_then(|t| t.as_str())
+            .map(ThemeMode::from_str)
             .unwrap_or(ThemeMode::Dark);
+        let initial_tab = gui_state
+            .as_ref()
+            .and_then(|v| v.get("tab"))
+            .and_then(|t| t.as_str())
+            .map(MainTab::from_str)
+            .unwrap_or(MainTab::Images);
         theme::apply(&cc.egui_ctx, theme);
 
         let log_dir = {
@@ -168,6 +214,7 @@ impl App {
             initial,
             cfg_err,
         );
+        app.tab = initial_tab;
         let perf = flashcomp_core::win_perf::boost_process();
         app.logger.info(&perf);
         app.push_log(LogLevel::Info, perf);
@@ -194,6 +241,7 @@ impl App {
             config_path,
             logger,
             theme,
+            tab: MainTab::Images,
             mode,
             items: Vec::new(),
             selected: BTreeSet::new(),
@@ -268,18 +316,28 @@ impl App {
         });
     }
 
-    fn save_theme(&self) {
+    fn save_gui_state(&self) {
         let Some(dir) = self.config_path.parent() else {
             return;
         };
-        let state = serde_json::json!({ "theme": self.theme.as_str() });
+        let state = serde_json::json!({
+            "theme": self.theme.as_str(),
+            "tab": self.tab.as_str(),
+        });
         let _ = std::fs::write(dir.join("gui_state.json"), state.to_string());
     }
 
     fn toggle_theme(&mut self) {
         self.theme = self.theme.toggled();
         theme::apply(&self.ctx, self.theme);
-        self.save_theme();
+        self.save_gui_state();
+    }
+
+    fn set_tab(&mut self, tab: MainTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.save_gui_state();
+        }
     }
 
     fn open_in_explorer(&mut self, path: &Path) {
@@ -505,6 +563,7 @@ impl App {
             return;
         }
         self.merge_after_compress = true;
+        self.set_tab(MainTab::Videos);
         self.start_merge();
     }
 
@@ -1170,6 +1229,10 @@ impl App {
         } else if added > 0 {
             self.regroup();
         }
+        let next_tab = tab_after_scan(self.tab, !self.items.is_empty(), !self.videos.is_empty());
+        if next_tab != self.tab {
+            self.set_tab(next_tab);
+        }
     }
 
     fn on_merge_dir_done(&mut self, report: MergeReport) {
@@ -1278,6 +1341,24 @@ impl App {
         let open = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::O));
         if open {
             self.pick_files();
+        }
+
+        if self.settings.is_none() {
+            let (ctrl_tab, num1, num2) = ctx.input(|i| {
+                let cmd = i.modifiers.command;
+                (
+                    cmd && i.key_pressed(egui::Key::Tab),
+                    cmd && i.key_pressed(egui::Key::Num1),
+                    cmd && i.key_pressed(egui::Key::Num2),
+                )
+            });
+            if ctrl_tab {
+                self.set_tab(self.tab.toggled());
+            } else if num1 {
+                self.set_tab(MainTab::Images);
+            } else if num2 {
+                self.set_tab(MainTab::Videos);
+            }
         }
     }
 
@@ -1416,9 +1497,15 @@ impl App {
             {
                 self.pick_folder();
             }
+            let can_remove_selected =
+                idle && !self.selected.is_empty() && self.tab == MainTab::Images;
             if ui
-                .add_enabled(idle && !self.selected.is_empty(), egui::Button::new("移除选中"))
-                .on_disabled_hover_text("先在表格中选择一行或多行（Ctrl+点击多选）")
+                .add_enabled(can_remove_selected, egui::Button::new("移除选中"))
+                .on_disabled_hover_text(if self.tab == MainTab::Videos {
+                    "移除源视频请在「视频合并」标签里右键源节点；图片行选择请切到「图片列表」标签"
+                } else {
+                    "先在图片表格中选择一行或多行（Ctrl+点击多选）"
+                })
                 .clicked()
             {
                 self.remove_selected();
@@ -1621,52 +1708,219 @@ impl App {
     }
 
     fn ui_central(&mut self, ui: &mut egui::Ui) {
-        // 底部视频合并区（可拖拽分隔）
         let p = Palette::for_mode(self.theme);
-        egui::Panel::bottom("video_flow_panel")
-            .resizable(true)
-            .default_size(190.0)
-            .min_size(70.0)
-            .max_size(460.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ui, |ui| self.ui_video_area(ui));
+        self.ui_tab_strip(ui);
 
-        if self.items.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(60.0);
-                ui.label(
-                    RichText::new("拖入图片 / 视频文件夹到窗口任意位置")
-                        .size(17.0)
-                        .color(p.text),
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("也可以点击工具栏「添加文件」「添加文件夹」，或 Ctrl+V 粘贴路径")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("支持 PNG · JPG · WebP · BMP · GIF · TIFF（HEIC/AVIF 待接入解码器）")
-                        .size(12.0)
-                        .color(p.muted),
-                );
-            });
-            return;
+        match self.tab {
+            MainTab::Images => {
+                if self.items.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(56.0);
+                        ui.label(
+                            RichText::new("图片列表为空 — 拖入图片或文件夹到窗口任意位置")
+                                .size(17.0)
+                                .color(p.text),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("也可以点击工具栏「添加文件」「添加文件夹」，或 Ctrl+V 粘贴路径")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("支持 PNG · JPG · WebP · BMP · GIF · TIFF（HEIC/AVIF 待接入解码器）")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        if !self.videos.is_empty() {
+                            ui.add_space(14.0);
+                            if ui
+                                .button(format!("队列里有 {} 个视频 — 前往视频合并标签", self.videos.len()))
+                                .clicked()
+                            {
+                                self.set_tab(MainTab::Videos);
+                            }
+                        }
+                    });
+                    return;
+                }
+                self.ui_table(ui);
+            }
+            MainTab::Videos => {
+                if self.videos.is_empty() && self.targets.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(56.0);
+                        ui.label(
+                            RichText::new("视频合并列表为空 — 拖入包含视频的文件夹")
+                                .size(17.0)
+                                .color(p.text),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("加入视频后，此处显示合并分组流图与转码进度")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        if !self.items.is_empty() {
+                            ui.add_space(14.0);
+                            if ui
+                                .button(format!("已有 {} 张图片 — 返回图片列表标签", self.items.len()))
+                                .clicked()
+                            {
+                                self.set_tab(MainTab::Images);
+                            }
+                        }
+                    });
+                    return;
+                }
+                self.ui_video_area(ui);
+            }
         }
-        self.ui_table(ui);
+    }
+
+    /// 浏览器风格标签栏：圆角顶角卡片 + 当前页蓝色顶条，活动标签底部与内容区融为一体。
+    fn ui_tab_strip(&mut self, ui: &mut egui::Ui) {
+        let p = Palette::for_mode(self.theme);
+        let strip_h = 38.0;
+        let (strip_rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), strip_h), Sense::hover());
+        let painter = ui.painter();
+        // 标签栏底色与底部分隔线
+        painter.rect_filled(strip_rect, 0.0, p.panel2);
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(strip_rect.left(), strip_rect.bottom() - 1.0),
+                egui::vec2(strip_rect.width(), 1.0),
+            ),
+            0.0,
+            p.border,
+        );
+
+        let img_dot = if self.items.iter().any(|i| i.status == ImgStatus::Compressing) {
+            Some(RUN)
+        } else if self.items.iter().any(|i| i.status == ImgStatus::Failed) {
+            Some(ERR)
+        } else {
+            None
+        };
+        let vid_dot = if self.targets.iter().any(|t| t.status == "合并中") {
+            Some(RUN)
+        } else if self
+            .targets
+            .iter()
+            .any(|t| matches!(t.status.as_str(), "失败" | "时长异常"))
+        {
+            Some(ERR)
+        } else {
+            None
+        };
+
+        let tabs = [
+            (MainTab::Images, format!("图片列表 ({})", self.items.len()), img_dot),
+            (MainTab::Videos, format!("视频合并 ({})", self.videos.len()), vid_dot),
+        ];
+        let font = egui::FontId::proportional(12.5);
+        let corner = egui::CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        };
+        let mut x = strip_rect.left() + 10.0;
+
+        for (idx, (tab, label, dot)) in tabs.into_iter().enumerate() {
+            let galley = painter.layout_no_wrap(label.clone(), font.clone(), p.text);
+            let dot_w = if dot.is_some() { 14.0 } else { 0.0 };
+            let w = (galley.size().x + 28.0 + dot_w).clamp(136.0, 260.0);
+            let tab_h = strip_h - 5.0;
+            let r = egui::Rect::from_min_size(
+                egui::pos2(x, strip_rect.bottom() - tab_h),
+                egui::vec2(w, tab_h),
+            );
+            let resp = ui.interact(r, ui.scope_id().with(("main_tab", idx)), Sense::click());
+            let active = self.tab == tab;
+
+            let fill = if active {
+                p.panel
+            } else if resp.hovered() {
+                p.btn
+            } else {
+                p.input_bg
+            };
+            let stroke = if active {
+                Stroke::new(1.0, p.border2)
+            } else {
+                Stroke::new(1.0, p.border)
+            };
+            painter.rect(r, corner, fill, stroke, egui::StrokeKind::Inside);
+            if active {
+                // 顶部高亮细条 + 底部盖住分隔线（与内容区视觉连通）
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.top() + 1.0),
+                        egui::pos2(r.right() - 1.0, r.top() + 3.0),
+                    ),
+                    0.0,
+                    ACCENT_DOT,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.left() + 1.0, r.bottom() - 2.0),
+                        egui::pos2(r.right() - 1.0, strip_rect.bottom()),
+                    ),
+                    0.0,
+                    p.panel,
+                );
+            }
+
+            let mut tx = r.left() + 14.0;
+            if let Some(c) = dot {
+                painter.circle_filled(egui::pos2(tx + 3.5, r.center().y), 3.5, c);
+                tx += 14.0;
+            }
+            painter.text(
+                egui::pos2(tx, r.center().y + 1.0),
+                egui::Align2::LEFT_CENTER,
+                &label,
+                font.clone(),
+                if active { p.text } else { p.muted },
+            );
+
+            let resp = if active {
+                resp
+            } else {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            if resp.clicked() {
+                self.set_tab(tab);
+            }
+            x += w + 4.0;
+        }
+
+        // 右侧快捷键 / 当前页交互提示（空间充足时显示）
+        let right_avail = strip_rect.right() - 14.0 - x;
+        if right_avail > 240.0 {
+            let hint = match self.tab {
+                MainTab::Images => "Ctrl+点击多选 · 双击定位文件 · Ctrl+Tab 切换标签",
+                MainTab::Videos => "单击目标节点展开来源 · 右键源节点移除 · Ctrl+Tab 切换标签",
+            };
+            painter.text(
+                egui::pos2(strip_rect.right() - 14.0, strip_rect.center().y + 2.0),
+                egui::Align2::RIGHT_CENTER,
+                hint,
+                egui::FontId::proportional(11.5),
+                p.muted,
+            );
+        }
     }
 
     fn ui_video_area(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_mode(self.theme);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.label(
-                RichText::new("视频合并 (单击目标视频展开来源链路 · 悬停查看详情)")
+                RichText::new("合并流图（单击目标视频展开/收起来源链路 · 悬停查看详情 · 右键源节点移除）")
                     .color(p.muted)
                     .size(12.0),
             );
@@ -1681,8 +1935,7 @@ impl App {
             ..
         } = self;
         let dark = *theme == ThemeMode::Dark;
-        // 流图画布高度随目标数增长（14 个目标 ≈ 830px），必须放进 ScrollArea：
-        // 否则内容高度会把底部面板撑到 max_size 并占满整个中央区，表格与流图重叠。
+        // 流图画布高度随目标数增长（14 个目标 ≈ 830px），包在 ScrollArea 内自适应标签页高度。
         let action = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| flow::ui_flow(ui, p, dark, flow, videos, targets, video_links))
@@ -2302,8 +2555,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_selected_and_clear_all_update_queue() {
-        let dir = tmp_dir("queue_ops");
+    fn remove_selected_and_clear_all_update_queue() {        let dir = tmp_dir("queue_ops");
         let mut app = test_app(&dir, OutputMode::Subdir);
         for name in ["a.png", "b.png", "c.png"] {
             app.items.push(QueueItem::pending(
@@ -2340,5 +2592,100 @@ mod tests {
         app.set_mode(OutputMode::Overwrite);
         assert_eq!(app.mode, OutputMode::Overwrite);
         assert!(app.logs.iter().any(|l| l.text.contains("输出模式: 覆盖")));
+    }
+
+    #[test]
+    fn main_tab_switch_persists_and_survives_theme_toggle() {
+        let dir = tmp_dir("tabs");
+        let mut app = test_app(&dir, OutputMode::Subdir);
+        assert_eq!(app.tab, MainTab::Images);
+        assert_eq!(MainTab::from_str("videos"), MainTab::Videos);
+        assert_eq!(MainTab::from_str("images"), MainTab::Images);
+        assert_eq!(MainTab::from_str("unknown"), MainTab::Images);
+
+        app.set_tab(MainTab::Videos);
+        let state_path = dir.join("cfg").join("gui_state.json");
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(v["tab"], "videos");
+        assert_eq!(v["theme"], "dark");
+
+        app.toggle_theme();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(v["tab"], "videos", "切换主题不能把已选标签重置");
+        assert_eq!(v["theme"], "light");
+
+        app.set_tab(MainTab::Images);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(v["tab"], "images");
+        assert_eq!(v["theme"], "light");
+    }
+
+    #[test]
+    fn tab_after_scan_and_click_switch_tabs() {
+        assert_eq!(tab_after_scan(MainTab::Images, false, true), MainTab::Videos);
+        assert_eq!(tab_after_scan(MainTab::Images, true, true), MainTab::Images);
+        assert_eq!(tab_after_scan(MainTab::Videos, true, false), MainTab::Videos);
+
+        let dir = tmp_dir("tab_click");
+        let mut app = test_app(&dir, OutputMode::Subdir);
+
+        // 渲染一帧拿到实际标签宽度，再模拟鼠标点击第二个标签
+        let run_frame = |app: &mut App, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1000.0, 700.0),
+            ));
+            raw.events = events;
+            let ctx = app.ctx.clone();
+            let mut out = ctx.run_ui(raw, |ui| app.ui_central(ui));
+            out.textures_delta.clear();
+        };
+        run_frame(&mut app, Vec::new());
+        let galley = {
+            let painter = egui::Painter::new(
+                app.ctx.clone(),
+                egui::LayerId::new(egui::Order::Middle, egui::Id::unique("tab_test")),
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1000.0, 700.0)),
+            );
+            painter.layout_no_wrap(
+                "图片列表 (0)".to_string(),
+                egui::FontId::proportional(12.5),
+                Color32::WHITE,
+            )
+        };
+        let w1 = (galley.size().x + 28.0f32).clamp(136.0, 260.0);
+        // tab2 从 x = 10 + w1 + 4 开始
+        let cx = 10.0 + w1 + 4.0 + 30.0;
+        let pos = egui::pos2(cx, 33.0);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run_frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        assert_eq!(app.tab, MainTab::Videos, "点击「视频合并」标签应切换到视频页");
     }
 }
